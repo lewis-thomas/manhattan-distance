@@ -1,0 +1,6 @@
+*.bin
+*.json
+__pycache__/
+
+/grid-neighbors-binary
+/grid-neighbors
