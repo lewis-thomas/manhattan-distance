@@ -11,8 +11,8 @@ import "core:math/bits"
 import "core:thread"
 import "core:sync"
 
-THREAD_COUNT :: 4
-THREAD_STRIP_SIZE :: 256
+THREAD_COUNT :: 10
+THREAD_STRIP_SIZE :: 64
 
 Grid_Data :: struct {
 	distance_threshold: u32,
@@ -24,7 +24,7 @@ Grid_Data :: struct {
 }
 
 Row_Job :: struct {
-    first_row, end_row: int,
+    next_row: ^int,
 	halo: u32,
 	grid_data: ^Grid_Data,
 	scratch_blue: []u32,
@@ -225,6 +225,8 @@ expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
 	scratch := make([]u32, workers * 2 * words_per_buffer)
 	defer delete(scratch)
 
+	// first row is padded
+	next_row := 1
 	sync.wait_group_add(&finished, workers)
 	// we need to loop THREAD_COUNT times initializing each job with its own blue and green scratch pads
 	// then each job runs the full expansion over and over in strips until all strips are complete
@@ -233,8 +235,7 @@ expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
 		mid := start + words_per_buffer
 
 		job = Row_Job{
-			first_row     = int(1 + worker * rows / workers),
-			end_row       = int((worker + 1) * rows / workers),
+			next_row      = &next_row,
 			halo          = halo,
 			grid_data     = grid_data,
 			scratch_blue  = scratch[start:mid],
@@ -261,10 +262,20 @@ thread_process_strip :: proc(task: thread.Task) {
 	stride := (cols + 32) / 32
 	halo := int(job.halo)
 
-	start_index := min(0, job.first_row - int(job.halo))
-	for first := job.first_row; first <= job.end_row; first += THREAD_STRIP_SIZE {
+	for {
+		first := sync.atomic_add_explicit(
+			job.next_row,
+			THREAD_STRIP_SIZE,
+			.Relaxed,
+		)
+
+		if first > rows {
+			break
+		}
+
+
+		last := min(rows, first + THREAD_STRIP_SIZE - 1)
 		// copy job.grid_data.data to scratch_blue
-		last := min(int(job.end_row), first + THREAD_STRIP_SIZE - 1)
 		src_first := max(1, first - halo)
 		src_last := min(rows, last + halo)
 
