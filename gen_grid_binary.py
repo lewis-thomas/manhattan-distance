@@ -8,32 +8,30 @@ def generate_random_binary_grid(rows, cols, num_positive):
     """
     Pack flags into word-aligned rows with at least one trailing zero bit.
 
-    The header dimensions describe the interior. Every row contains ceil((cols+1)/32)
-    words, leaving at least one zero bit after its data. There is also a zero
-    padding row at the top and bottom. Bit 0 is the leftmost cell in each word.
+    Store exactly rows * ceil((cols+1)/32) words, starting with row zero.
+    Bit 0 is the leftmost cell in each word.
     """
     total_cells = rows * cols
     if rows <= 0 or cols <= 0 or not 0 <= num_positive <= total_cells:
         raise ValueError("Expected positive dimensions and a flag count within the grid")
 
     row_stride = (cols + 1 + 31) // 32
-    word_count = (rows + 2) * row_stride
+    word_count = rows * row_stride
     grid = array("I", [0]) * word_count
     assert grid.itemsize == 4, "Expected 32-bit unsigned array elements"
     chosen_indices = set()
 
     print(f"Placing {num_positive} flags in a {rows} x {cols} grid with {word_count} stored words...")
-    print(f"physically laid out as rows of {row_stride} words with {(row_stride *32) - cols} padding...")
+    print(f"Each row has {row_stride} words with {row_stride * 32 - cols} trailing zero bits.")
 
     while len(chosen_indices) < num_positive:
-        # Choose from interior cells only, so padding rows and tail bits stay zero.
         random_index = random.randrange(total_cells)
         if random_index in chosen_indices:
             continue
         chosen_indices.add(random_index)
 
         row, col = divmod(random_index, cols)
-        word_index = (row + 1) * row_stride + col // 32
+        word_index = row * row_stride + col // 32
         bit = col % 32
         grid[word_index] |= 1 << bit
 
@@ -45,10 +43,10 @@ def main():
     """Main function to parse arguments and run the script."""
     parser = argparse.ArgumentParser(
         description=(
-            "Generate a bit-packed binary grid with word-aligned rows, at least "
-            "one trailing zero bit per row, and zero rows at the top and bottom. "
-            "The <IIIQ header stores the threshold, interior rows, interior columns, "
-            "and flag count; the payload contains little-endian u32 words."
+            "Generate a bit-packed binary grid with word-aligned rows and at least "
+            "one trailing zero bit per row. The <IIIQ header stores the threshold, "
+            "rows, columns, and flag count. The payload contains exactly the "
+            "specified rows as little-endian u32 words."
         )
     )
     

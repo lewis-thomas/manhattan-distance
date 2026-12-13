@@ -74,11 +74,8 @@ main :: proc() {
 milliseconds_ :: proc(duration: time.Duration) -> f64 {
         return time.duration_microseconds(duration) / 1000.0
 }
-// parse_file reads a threshold followed by a two-dimensional integer array.
-// A point is emitted for every non-negative, non-zero grid value.
-parse_file_to_ints :: proc(buffer: []byte, grid_data: ^Grid_Data, allocator := context.allocator) -> (bool) {
-	//buffer, err := os.read_entire_file(path, allocator)
-
+// The first grid row starts immediately after the 20-byte header.
+parse_file_to_ints :: proc(buffer: []byte, grid_data: ^Grid_Data) -> bool {
 	if len(buffer) < 20 {
 		return false
 	}
@@ -92,26 +89,14 @@ parse_file_to_ints :: proc(buffer: []byte, grid_data: ^Grid_Data, allocator := c
 	grid_data.last_word_mask = valid_lw_bits == 0 ? max(u32) : (u32(1) << valid_lw_bits) - 1
 
 	stride := (u64(grid_data.cols) + 32) / 32
-	expected_bytes := 4 * (u64(grid_data.rows) + 2) * stride
+	expected_bytes := 4 * u64(grid_data.rows) * stride
 	if grid_data.rows == 0 || grid_data.cols == 0 ||
 	u64(len(buffer) - 20) != expected_bytes {
 		return false
 	}
 
-	// short circuit on empty
-	if grid_data.num_flags == 0 {
-		return true
-	}
-
-
 	fmt.printfln("distance_threshold %d rows %d cols %d num_flags %d", grid_data.distance_threshold, grid_data.rows, grid_data.cols, grid_data.num_flags)
-	grid_words := grid_data.rows * grid_data.cols + grid_data.rows * grid_data.cols / 32 > 0 ? 1 : 0 
-	//result : []u32 = make(grid_words)
-	//grid_data.data := make([dynamic]u32, 0, grid_words, allocator)
-
-	source := mem.slice_data_cast([]u32, buffer[20:])
-
- 	grid_data.data = mem.slice_data_cast([]u32, buffer[20:])
+	grid_data.data = mem.slice_data_cast([]u32, buffer[20:])
 	return true
 }
 /*
@@ -217,16 +202,15 @@ expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
 
     finished: sync.Wait_Group
 	stride := (cols + 32) / 32
-	halo : = min(u32(rows), threshold)
-	scratch_rows := min(rows, THREAD_STRIP_SIZE + 2 * int(halo)) + 2
+	halo := min(u32(rows), threshold)
+	scratch_rows := min(rows, THREAD_STRIP_SIZE + 2 * int(halo))
 	words_per_buffer := scratch_rows * stride
 
 	// allocate one scratch space for blue and green for all threads we can later pass slices 
 	scratch := make([]u32, workers * 2 * words_per_buffer)
 	defer delete(scratch)
 
-	// first row is padded
-	next_row := 1
+	next_row := 0
 	sync.wait_group_add(&finished, workers)
 	// we need to loop THREAD_COUNT times initializing each job with its own blue and green scratch pads
 	// then each job runs the full expansion over and over in strips until all strips are complete
@@ -269,22 +253,20 @@ thread_process_strip :: proc(task: thread.Task) {
 			.Relaxed,
 		)
 
-		if first > rows {
+		if first >= rows {
 			break
 		}
 
 
-		last := min(rows, first + THREAD_STRIP_SIZE - 1)
-		// copy job.grid_data.data to scratch_blue
-		src_first := max(1, first - halo)
-		src_last := min(rows, last + halo)
+		// Strip and halo bounds are zero-based and inclusive.
+		last := min(rows, first + THREAD_STRIP_SIZE) - 1
+		src_first := max(0, first - halo)
+		src_last := min(rows - 1, last + halo)
+		local_first := first - src_first
+		local_last := last - src_first
+		local_max := src_last - src_first
 
-		local_rows := src_last - src_first + 1
-		local_first := first - src_first + 1
-		local_last := last - src_first + 1
-
-		copy(job.scratch_blue[stride:(local_rows + 1) * stride],
-				grid.data[src_first * stride:(src_last + 1) * stride])
+		copy(job.scratch_blue, grid.data[src_first * stride:(src_last + 1) * stride])
 
 		job.count += u64(thread_expand_strip_log(
     		job.scratch_blue,
@@ -294,7 +276,7 @@ thread_process_strip :: proc(task: thread.Task) {
 			grid.last_word_mask,
 			u32(local_first),
 			u32(local_last),
-			u32(local_rows),
+			u32(local_max),
 		))
 	}
 }
@@ -317,7 +299,7 @@ thread_expand_strip_log :: proc(
 	for {
 		final_pass := expansion == distance_threshold - expanded
 
-		pass_first, pass_last := u32(1), max_row
+		pass_first, pass_last := u32(0), max_row
 		if final_pass {
 			pass_first, pass_last = first_row, last_row
 		}
@@ -373,18 +355,18 @@ thread_expand_log_ct_expansion :: proc(
     first_row, last_row, max_row: u32,
     do_count: bool,
 ) -> u32 {
-    first, last, rows := int(first_row), int(last_row), int(max_row)
+    first, last, local_max := int(first_row), int(last_row), int(max_row)
 
     if do_count {
         return expand_grid_log2(
             current, nil, expansion, cols, last_word_mask,
-            first, last, rows, true,
+            first, last, local_max, true,
         )
     }
 
     return expand_grid_log2(
         current, next, expansion, cols, last_word_mask,
-        first, last, rows, false,
+        first, last, local_max, false,
     )
 }
 
@@ -398,10 +380,9 @@ expand_grid_log2 :: proc(
 ) -> u32 {
 	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
 	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	first_grid_row := 1
 	count : u32 = 0
  	jump := int(expansion)
-	top_end := min(last_row, jump)
+	top_end := min(last_row, jump - 1)
 	if first_row <= top_end {
 		count += expand_grid_log2_top(
 			data, data_next, expansion, cols, last_word_mask,
@@ -410,7 +391,7 @@ expand_grid_log2 :: proc(
 	}
 	last_bit := u32(1) << ((uint(cols) - 1) % 32)
 
-	for row : int = max(first_row, 1 + jump); row <= min(last_row, max_row - jump); row+=1 {
+	for row : int = max(first_row, jump); row <= min(last_row, max_row - jump); row+=1 {
 		row_start : int = row * row_stride;
 		index := row_start
 		current := data[index]
@@ -480,7 +461,6 @@ expand_grid_log2_top :: proc (
 ) -> u32 {
 	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
 	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	first_grid_row := 1
 	count : u32 = 0
 	last_bit := u32(1) << ((uint(cols) - 1) % 32)
 		
@@ -492,7 +472,7 @@ expand_grid_log2_top :: proc (
 		left_fill := (current & 1) != 0 ? (u32(1) << expansion) - 1 : 0
 		from_left := (current << expansion) | left_fill
 		from_right := (current >> expansion) | (data[index+1] << (32 - expansion))
-		from_up :=  data[row_stride]
+		from_up := data[0]
 		from_down := data[index + (row_stride * int(expansion))]
 		if (COUNT_ONLY) {
 			count += (bits.count_ones((current | from_left | from_right | from_up | from_down)))	
@@ -505,7 +485,7 @@ expand_grid_log2_top :: proc (
 			current = data[index]
 			from_left = (current << expansion) | (data[index-1] >> (32 - expansion))
 			from_right = (current >> expansion) | (data[index+1] << (32 - expansion))
-			from_up :=  data[word + row_stride]
+			from_up = data[word]
 			from_down = data[index + (row_stride * int(expansion))]
 			if (COUNT_ONLY) {
 				count += (bits.count_ones((current | from_left | from_right | from_up | from_down)))	
@@ -522,7 +502,7 @@ expand_grid_log2_top :: proc (
 		extended_current := current | tail_fill
 		from_right = (extended_current >> expansion) | (edge_fill << (32 - expansion))
 
-		from_up = data[row_stride + words_per_row - 1]
+		from_up = data[words_per_row - 1]
 		from_down = data[index + (row_stride * int(expansion))]
 		if (COUNT_ONLY) {
 			count += (bits.count_ones((current | from_left | from_right | from_up | from_down) & last_word_mask))	
@@ -543,7 +523,6 @@ expand_grid_log2_bottom :: proc(
 ) -> u32 {
 	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
 	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	first_grid_row := 1
 	count : u32 = 0
  	jump := int(expansion)
 	last_bit := u32(1) << ((uint(cols) - 1) % 32)
@@ -602,7 +581,7 @@ count_only :: proc(data: []u32, rows: int, cols: int) -> (u64) {
 	total: u64
 	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
 	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	for row : int = 1 ; row <= rows; row+=1 {
+	for row in 0..<rows {
 		row_start :int = row * row_stride;
 		for word :int = 0; word < words_per_row; word+=1 {
 			index := row_start + word
@@ -627,7 +606,7 @@ expand_grid :: proc (grid_data: ^Grid_Data) -> (u64) {
 		return count_only(input, rows, cols)
 	}
 	if threshold == 1 {
-		return expand_and_count(input, rows, cols, grid_data.last_word_mask)
+		return expand_grid_once(input, nil, grid_data, 0, rows, true)
 	}
 
 	// Only intermediate passes need a destination. Reuse two buffers for longer runs.
@@ -651,7 +630,7 @@ expand_grid :: proc (grid_data: ^Grid_Data) -> (u64) {
 		sync.wait_group_add(&finished, worker_count)
 		for &job, worker in jobs {
 			job = Iterative_Row_Job{
-				first_row = 1 + worker * rows / worker_count,
+				first_row = worker * rows / worker_count,
 				end_row   = (worker + 1) * rows / worker_count,
 				grid_data = grid_data,
 				input     = input,
@@ -667,7 +646,7 @@ expand_grid :: proc (grid_data: ^Grid_Data) -> (u64) {
 		input = output
 	}
 	thread.pool_finish(&pool)
-	return expand_and_count(input, rows, cols, grid_data.last_word_mask)
+	return expand_grid_once(input, nil, grid_data, 0, rows, true)
 }
 
 Iterative_Row_Job :: struct {
@@ -680,51 +659,43 @@ Iterative_Row_Job :: struct {
 thread_expand :: proc(task: thread.Task) {
 	job := cast(^Iterative_Row_Job)task.data
 	defer sync.wait_group_done(job.finished)
-	expand_grid_once(job.input, job.output, int(job.grid_data.cols), job.grid_data.last_word_mask, job.first_row, job.end_row)
+	expand_grid_once(job.input, job.output, job.grid_data, job.first_row, job.end_row, false)
 }
 
-expand_grid_once :: proc(data: []u32, data_next: []u32, cols: int, last_word_mask: u32, first_row: int, last_row: int) {
-//	col_in_words
-	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
-	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	for row : int = first_row ; row <= last_row; row+=1 {
-		row_start :int = row * row_stride;
-		for word :int = 0; word < words_per_row; word+=1 {
-			index := row_start + word
-			current:= data[index]
-			from_left := (current << 1) | (data[index-1] >> 31)
-			from_right := (current >> 1) | (data[index+1] << 31)
-			from_up := data[index - row_stride]
-			from_down := data[index + row_stride]
-			data_next[index] = current | from_left | from_right | from_up | from_down;
-		}
-		data_next[row_start + words_per_row - 1] &= last_word_mask;
-	}
-}
-
-expand_and_count :: proc(data: []u32, rows: int, cols: int, last_word_mask: u32) -> (u64) {
-//	col_in_words
+expand_grid_once :: proc(
+	data, data_next: []u32,
+	grid: ^Grid_Data,
+	first_row, end_row: int,
+	$COUNT_ONLY: bool,
+) -> u64 {
+	rows, cols := int(grid.rows), int(grid.cols)
+	words_per_row := (cols + 31) / 32
+	stride := (cols + 32) / 32
 	total: u64
-	words_per_row :  int = cols / 32 + (cols % 32 == 0 ? 0 : 1)
-	row_stride : int = words_per_row + (cols % 32 == 0 ? 1 : 0) // if last col is full we pad a word
-	for row : int = 1 ; row <= rows; row+=1 {
-		row_start :int = row * row_stride;
-		for word :int = 0; word < words_per_row -1; word+=1 {
-			index := row_start + word
-			current:= data[index]
-			from_left := (current << 1) | (data[index-1] >> 31)
-			from_right := (current >> 1) | (data[index+1] << 31)
-			from_up := data[index - row_stride]
-			from_down := data[index + row_stride]
-			total += u64(bits.count_ones(current | from_left | from_right | from_up | from_down))
+
+	for row in first_row..<end_row {
+		start := row * stride
+		// At either edge the current row is already part of the union.
+		above := max(0, row - 1) * stride
+		below := min(rows - 1, row + 1) * stride
+		for word in 0..<words_per_row {
+			index := start + word
+			current := data[index]
+			covered := current | (current << 1) | (current >> 1) | data[above + word] | data[below + word]
+			if word > 0 {
+				covered |= data[index - 1] >> 31
+			}
+			if word + 1 < words_per_row {
+				covered |= data[index + 1] << 31
+			} else {
+				covered &= grid.last_word_mask
+			}
+			when COUNT_ONLY {
+				total += u64(bits.count_ones(covered))
+			} else {
+				data_next[index] = covered
+			}
 		}
-		index := row_start + words_per_row -1
-		current:= data[index]
-		from_left := (current << 1) | (data[index-1] >> 31)
-		from_right := (current >> 1) | (data[index+1] << 31)
-		from_up := data[index - row_stride]
-		from_down := data[index + row_stride]
-		total += u64(bits.count_ones((current | from_left | from_right | from_up | from_down) & last_word_mask))
 	}
 	return total
 }
