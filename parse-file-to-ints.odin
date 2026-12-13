@@ -42,7 +42,19 @@ main :: proc() {
         }
 		fmt.printfln("using %s", os.args[1])
         total_start := time.tick_now()
-        err := parse_file_to_ints(os.args[1], &grid_data)
+
+		buffer, err := vmem.map_file_from_path(os.args[1], {.Read})
+		if err != nil {
+			fmt.eprintln("could not map input:", err)
+			return
+		}
+		defer vmem.unmap_file(buffer)
+
+		if !parse_file_to_ints(buffer, &grid_data) {
+			fmt.eprintln("invalid grid file")
+			return
+		}
+
         parse_time := time.tick_now()
 
 
@@ -64,17 +76,11 @@ milliseconds_ :: proc(duration: time.Duration) -> f64 {
 }
 // parse_file reads a threshold followed by a two-dimensional integer array.
 // A point is emitted for every non-negative, non-zero grid value.
-parse_file_to_ints :: proc(path: string, grid_data: ^Grid_Data, allocator := context.allocator) -> (vmem.Map_File_Error) {
+parse_file_to_ints :: proc(buffer: []byte, grid_data: ^Grid_Data, allocator := context.allocator) -> (bool) {
 	//buffer, err := os.read_entire_file(path, allocator)
-    buffer, err := vmem.map_file_from_path(path, {.Read})
-	if err != nil {
-		return err
-	}
-	defer vmem.unmap_file(buffer)
 
-    assert(len(buffer) >= 24, "Expected header and at least one grid word")
-	if len(buffer) < 24 {
-		return nil
+	if len(buffer) < 20 {
+		return false
 	}
 
     grid_data.distance_threshold, _ = endian.get_u32(buffer[0:4],   .Little)
@@ -84,24 +90,29 @@ parse_file_to_ints :: proc(path: string, grid_data: ^Grid_Data, allocator := con
 
 	valid_lw_bits := grid_data.cols % 32;
 	grid_data.last_word_mask = valid_lw_bits == 0 ? max(u32) : (u32(1) << valid_lw_bits) - 1
+
+	stride := (u64(grid_data.cols) + 32) / 32
+	expected_bytes := 4 * (u64(grid_data.rows) + 2) * stride
+	if grid_data.rows == 0 || grid_data.cols == 0 ||
+	u64(len(buffer) - 20) != expected_bytes {
+		return false
+	}
+
 	// short circuit on empty
 	if grid_data.num_flags == 0 {
-		return nil
+		return true
 	}
 
 
-    fmt.printfln("distance_threshold %d rows %d cols %d num_flags %d", grid_data.distance_threshold, grid_data.rows, grid_data.cols, grid_data.num_flags)
+	fmt.printfln("distance_threshold %d rows %d cols %d num_flags %d", grid_data.distance_threshold, grid_data.rows, grid_data.cols, grid_data.num_flags)
 	grid_words := grid_data.rows * grid_data.cols + grid_data.rows * grid_data.cols / 32 > 0 ? 1 : 0 
 	//result : []u32 = make(grid_words)
 	//grid_data.data := make([dynamic]u32, 0, grid_words, allocator)
 
 	source := mem.slice_data_cast([]u32, buffer[20:])
 
-	// Allocate your buffer and copy all words at once.
-	grid_data.data = make([]u32, len(source), allocator)
-	copy(grid_data.data, source)
-
-	return nil
+ 	grid_data.data = mem.slice_data_cast([]u32, buffer[20:])
+	return true
 }
 /*
 expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
