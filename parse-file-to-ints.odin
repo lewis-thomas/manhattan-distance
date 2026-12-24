@@ -12,7 +12,7 @@ import "core:thread"
 import "core:sync"
 
 THREAD_COUNT :: 10
-THREAD_STRIP_SIZE :: 64
+THREAD_STRIP_SIZE :: 512
 
 Grid_Data :: struct {
 	distance_threshold: u32,
