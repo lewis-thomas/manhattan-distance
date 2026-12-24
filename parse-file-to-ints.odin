@@ -229,6 +229,7 @@ expand_ring_strip :: proc(
 				cols,
 				grid.last_word_mask,
 				false,
+				true
 			)
 		}
 
@@ -343,10 +344,10 @@ expand_row_dynamic_count :: proc(
     count_only: bool,
 ) -> u32 {
 	if (count_only) {
-		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, true) 
+		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, true, false)
 	}
 	else {
-		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, false) 
+		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, false, false)
 	}
 
 }
@@ -357,6 +358,7 @@ expand_row :: proc(
     cols: int,
     last_word_mask: u32,
     $COUNT_ONLY: bool,
+    $FIRST_EXPANSION: bool,
 ) -> u32 {
     // Expand one complete row
 		last := (cols - 1) / 32
@@ -378,7 +380,10 @@ expand_row :: proc(
 			current = current_row[index]
 			from_left = (current << expansion) | (current_row[index-1] >> (32 - expansion))
 			from_right = (current >> expansion) | (current_row[index+1] << (32 - expansion))
-			covered = current | from_left | from_right | above_row[index] | below_row[index]
+			covered = from_left | from_right | above_row[index] | below_row[index]
+			if (FIRST_EXPANSION) {
+				covered |= current
+			}
 			if (COUNT_ONLY) {
 				count += bits.count_ones(covered)		
 			} else {
