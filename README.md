@@ -46,15 +46,27 @@ python3 gen_grid_binary.py ROWS COLS PERCENTAGE DISTANCE OUTFILE
 
 ## How it works
 
-The program memory-maps the input and processes 32 cells at a time. Bit shifts
-move flags left and right, and bitwise OR combines them with the rows above
-and below. Counting set bits in the final pass gives the number of distinct
-cells covered.
+The program memory-maps the input and processes 32 cells at a time. Each pass
+uses bitwise OR to combine the covered cells with four shifted copies. Bit
+shifts move the coverage left and right, and reading rows above and below
+provides the vertical shifts. Counting set bits in the final pass gives the
+number of distinct cells covered.
 
 Workers process strips of rows. Each worker reads extra rows on both sides
 so flags across a strip boundary can contribute, then counts only its assigned
-rows. The expansion uses progressively larger steps of up to 31 cells. For
-grids too small or narrow for those steps, it advances one cell per pass.
+rows.
+
+### Logarithmic expansion
+
+The first pass covers a diamond of radius 1 around each flag. Once the radius
+is `r`, shifting the whole diamond by `r` cells in each direction fills a
+diamond of radius `2r` without gaps. This doubling keeps the number of passes
+logarithmic until the step size reaches the 31-cell limit for 32-bit shifts.
+
+The last step shrinks to fit the remaining distance. For example, a threshold
+of 10 takes five steps of `1, 1, 2, 4, 2` cells, reaching radii of
+`1, 2, 4, 8, 10`. Grids too small or narrow for these jumps use one cell
+per pass.
 
 ## Binary format
 

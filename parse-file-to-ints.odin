@@ -12,7 +12,7 @@ import "core:thread"
 import "core:sync"
 
 THREAD_COUNT :: 10
-THREAD_STRIP_SIZE :: 64
+THREAD_STRIP_SIZE :: 512
 
 Grid_Data :: struct {
 	distance_threshold: u32,
@@ -27,8 +27,7 @@ Row_Job :: struct {
     next_row: ^int,
 	halo: u32,
 	grid_data: ^Grid_Data,
-	scratch_blue: []u32,
-	scratch_green: []u32,
+	scratch_buffers: [][]u32,
 	finished: ^sync.Wait_Group,
 	count: u64,
 }
@@ -64,7 +63,7 @@ main :: proc() {
 			fmt.println("result: 0")
 			return
 		}
-//		result:= expand_grid_singlethread_log(&grid_data)
+
 		result:= expand_grid_log_threaded(&grid_data)
         process_time := time.tick_now()
 		fmt.printfln("final count is %d", result)
@@ -99,79 +98,6 @@ parse_file_to_ints :: proc(buffer: []byte, grid_data: ^Grid_Data) -> bool {
 	grid_data.data = mem.slice_data_cast([]u32, buffer[20:])
 	return true
 }
-/*
-expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
-    rows := int(grid_data.rows)
-    cols := int(grid_data.cols)
-    threshold := grid_data.distance_threshold
-    if rows == 0 || cols == 0 {
-        return 0
-    }
-    if threshold == 0 {
-        return count_only(grid_data.data, rows, cols)
-    }
-
-    // Use the iterative path for shapes the split kernel cannot handle.
-    jump_limit := int(min(threshold, 31))
-    last_word_bits := (cols - 1) % 32 + 1
-    if rows < 2 * jump_limit || cols <= 32 || last_word_bits < jump_limit {
-        return expand_grid(grid_data)
-    }
-
-    workers := min(max(THREAD_COUNT, 1), rows)
-    jobs := make([]Row_Job, workers)
-    defer delete(jobs)
-
-    pool: thread.Pool
-    thread.pool_init(&pool, context.allocator, workers)
-    thread.pool_start(&pool)
-    defer thread.pool_destroy(&pool)
-
-    finished: sync.Wait_Group
-    data := &grid_data.data
-    expanded: u32
-    expansion: u32 = 1
-	max_halo := threshold / 2
-	slice_size := THREAD_STRIP_SIZE + max_halo
-	// allocate one scratch space for blue and green for all threads we can later pass slices 
-	scratch:= make([]u32, 2 * THREAD_COUNT * slice_size * grid_data.cols, context.allocator)
-	defer delete(scratch)
-	strip_start : u32 = 0
-    for {
-        final_pass := expansion == threshold - expanded
-        sync.wait_group_add(&finished, workers)
-
-        for &job, worker in jobs {
-            job = Row_Job{
-                first_row  = 1 + worker * rows / workers,
-                end_row    = (worker + 1) * rows / workers,
-                grid_data  = grid_data,
-				scratch_blue = scratch[strip_start : slice_size],
-				scratch_green = scratch[strip_start + slice_size : strip_start + 2*slice_size],
-                finished   = &finished,
-                final_pass = final_pass,
-            }
-			strip_start += 2 * slice_size
-            thread.pool_add_task(&pool, context.allocator, thread_expand_log, &job)
-        }
-        sync.wait_group_wait(&finished)
-
-        if final_pass {
-            thread.pool_finish(&pool)
-            count: u64
-            for job in jobs {
-                count += job.count
-            }
-            return count
-        }
-
-        data, data_next = data_next, data
-        expanded += expansion
-        expansion = min(min(expanded, threshold - expanded), 31)
-    }
-}
-*/
-
 
 expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
     rows := int(grid_data.rows)
@@ -203,37 +129,36 @@ expand_grid_log_threaded :: proc(grid_data: ^Grid_Data) -> u64 {
     finished: sync.Wait_Group
 	stride := (cols + 32) / 32
 	halo := min(u32(rows), threshold)
-	scratch_rows := min(rows, THREAD_STRIP_SIZE + 2 * int(halo))
-	words_per_buffer := scratch_rows * stride
 
-	// allocate one scratch space for blue and green for all threads we can later pass slices 
-	scratch := make([]u32, workers * 2 * words_per_buffer)
-	defer delete(scratch)
+	ring_buffers := build_ring_buffers(threshold, stride, workers)
+	defer delete(ring_buffers)
+	remaining := ring_buffers
 
 	next_row := 0
 	sync.wait_group_add(&finished, workers)
 	// we need to loop THREAD_COUNT times initializing each job with its own blue and green scratch pads
 	// then each job runs the full expansion over and over in strips until all strips are complete
 	for &job, worker in jobs {
-		start := worker * 2 * words_per_buffer 
-		mid := start + words_per_buffer
-
 		job = Row_Job{
-			next_row      = &next_row,
-			halo          = halo,
-			grid_data     = grid_data,
-			scratch_blue  = scratch[start:mid],
-			scratch_green = scratch[mid:mid + words_per_buffer],
-			finished      = &finished,
+			next_row        = &next_row,
+			halo            = halo,
+			grid_data       = grid_data,
+			scratch_buffers = slice_ring_buffers(
+				&remaining, threshold, stride,
+			),
+			finished        = &finished,
 		}
 		thread.pool_add_task(&pool, context.allocator, thread_process_strip, &job)
 	}
+
+	assert(len(remaining) == 0)
 	sync.wait_group_wait(&finished)
 
 	thread.pool_finish(&pool)
 	count: u64
 	for job in jobs {
 		count += job.count
+	    delete(job.scratch_buffers)
 	}
 	return count
 }
@@ -257,30 +182,231 @@ thread_process_strip :: proc(task: thread.Task) {
 			break
 		}
 
-
 		// Strip and halo bounds are zero-based and inclusive.
 		last := min(rows, first + THREAD_STRIP_SIZE) - 1
-		src_first := max(0, first - halo)
-		src_last := min(rows - 1, last + halo)
-		local_first := first - src_first
-		local_last := last - src_first
-		local_max := src_last - src_first
 
-		copy(job.scratch_blue, grid.data[src_first * stride:(src_last + 1) * stride])
-
-		job.count += u64(thread_expand_strip_log(
-    		job.scratch_blue,
-			job.scratch_green,
-			grid.distance_threshold,
-			cols,
-			grid.last_word_mask,
-			u32(local_first),
-			u32(local_last),
-			u32(local_max),
+		job.count += u64(expand_ring_strip(
+    		grid,
+			job.scratch_buffers,
+			first, 
+			last,
 		))
 	}
 }
 
+
+expand_ring_strip :: proc(
+    grid: ^Grid_Data,
+    scratch_buffers: [][]u32,
+    first, last: int,
+) -> u32 {
+	rows := int(grid.rows)
+	cols := int(grid.cols)
+	stride := (cols + 32) / 32
+
+	count: u32 = 0
+	halo := int(grid.distance_threshold) - 1
+
+	start_row := max(first - halo, 0)
+	last_row := min(last + halo, int(grid.rows-1))
+
+	if grid.distance_threshold == 1 {
+		return u32(expand_grid_once(
+			grid.data, nil, grid,
+			first, last + 1, true,
+		))
+	}
+
+	for i := start_row; i <= last + halo; i += 1 {
+
+		if i < rows {
+			expand_row(
+				ring_row(grid.data, max(0, i - 1), stride),
+				ring_row(grid.data, i, stride),
+				ring_row(grid.data, min(rows - 1, i + 1), stride),
+				ring_row(scratch_buffers[0], i, stride),
+				1,
+				cols,
+				grid.last_word_mask,
+				false,
+				true
+			)
+		}
+
+		count += expand_ring_strip_inner(
+			grid.distance_threshold,
+			grid.last_word_mask,
+			scratch_buffers,
+			cols, rows, i, stride, first, last,
+		)
+	}
+
+	return count
+}
+
+expand_ring_strip_inner::proc (distance_threshold, last_word_mask :u32,
+    scratch_buffers: [][]u32,
+	cols, rows, i, stride, first, last: int,
+	) -> u32 {
+	buffer:=0
+	expanded: u32 = 1
+	count: u32 = 0
+
+
+	for src, buffer in scratch_buffers {
+		expansion := next_expansion(expanded, distance_threshold)
+		expanded += expansion
+
+		row := i - int(expanded - 1)
+		halo := int(distance_threshold - expanded)
+
+		if row < max(0, first - halo) ||
+		row > min(rows - 1, last + halo) {
+			continue
+		}
+
+		count_only := expanded == distance_threshold
+
+		count += expand_row_dynamic(
+			ring_row(scratch_buffers[buffer], max(0, row - int(expansion)), stride),
+			ring_row(scratch_buffers[buffer], row, stride),
+			ring_row(scratch_buffers[buffer], min(rows - 1, row + int(expansion)), stride),
+			count_only ? nil : ring_row(scratch_buffers[buffer+1], row, stride),
+			expansion,
+			cols,
+			last_word_mask,
+			count_only,
+		)
+	}
+	return count;
+}
+
+ring_row :: proc(
+    buffer: []u32,
+    row: int,
+    stride: int,
+) -> []u32 {
+    capacity := len(buffer) / stride
+    start := (row % capacity) * stride
+
+    return buffer[start:start + stride]
+}
+expand_row_dynamic :: proc (
+    above_row, current_row, below_row: []u32,
+    destination: []u32,
+    expansion: u32,
+    cols: int,
+    last_word_mask: u32,
+    count_only: bool,
+) -> u32{
+			switch expansion {
+			case 1: return expand_row_dynamic_count(above_row, current_row, below_row, destination, 1, cols, last_word_mask, count_only)
+			case 2: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  2, cols, last_word_mask, count_only)
+			case 3: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  3, cols, last_word_mask, count_only)
+			case 4: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  4, cols, last_word_mask, count_only)
+			case 5: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  5, cols, last_word_mask, count_only)
+			case 6: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  6, cols, last_word_mask, count_only)
+			case 7: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  7, cols, last_word_mask, count_only)
+			case 8: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  8, cols, last_word_mask, count_only)
+			case 9: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  9, cols, last_word_mask, count_only)
+			case 10: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  10, cols, last_word_mask, count_only)
+			case 11: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  11, cols, last_word_mask, count_only)
+			case 12: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  12, cols, last_word_mask, count_only)
+			case 13: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  13, cols, last_word_mask, count_only)
+			case 14: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  14, cols, last_word_mask, count_only)
+			case 15: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  15, cols, last_word_mask, count_only)
+			case 16: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  16, cols, last_word_mask, count_only)
+			case 17: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  17, cols, last_word_mask, count_only)
+			case 18: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  18, cols, last_word_mask, count_only)
+			case 19: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  19, cols, last_word_mask, count_only)
+			case 20: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  20, cols, last_word_mask, count_only)
+			case 21: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  21, cols, last_word_mask, count_only)
+			case 22: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  22, cols, last_word_mask, count_only)
+			case 23: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  23, cols, last_word_mask, count_only)
+			case 24: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  24, cols, last_word_mask, count_only)
+			case 25: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  25, cols, last_word_mask, count_only)
+			case 26: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  26, cols, last_word_mask, count_only)
+			case 27: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  27, cols, last_word_mask, count_only)
+			case 28: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  28, cols, last_word_mask, count_only)
+			case 29: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  29, cols, last_word_mask, count_only)
+			case 30: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  30, cols, last_word_mask, count_only)
+			case 31: return expand_row_dynamic_count(above_row, current_row, below_row, destination,  31, cols, last_word_mask, count_only)
+		}
+	return 0
+}
+
+expand_row_dynamic_count :: proc(
+    above_row, current_row, below_row: []u32,
+    destination: []u32,
+    $expansion: u32,
+    cols: int,
+    last_word_mask: u32,
+    count_only: bool,
+) -> u32 {
+	if (count_only) {
+		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, true, false)
+	}
+	else {
+		return expand_row(above_row, current_row, below_row, destination, expansion, cols, last_word_mask, false, false)
+	}
+
+}
+expand_row :: proc(
+    above_row, current_row, below_row: []u32,
+    destination: []u32,
+    $expansion: u32,
+    cols: int,
+    last_word_mask: u32,
+    $COUNT_ONLY: bool,
+    $FIRST_EXPANSION: bool,
+) -> u32 {
+    // Expand one complete row
+		last := (cols - 1) / 32
+		count: u32 = 0
+		last_bit := u32(1) << u32((cols - 1) % 32)
+		current := current_row[0]
+		
+		left_fill := (current & 1) != 0 ? (u32(1) << expansion) - 1 : 0
+		from_left := (current << expansion) | left_fill
+		from_right := (current >> expansion) | (current_row[1] << (32 - expansion))
+		covered := current | from_left | from_right | above_row[0] | below_row[0]
+		if (COUNT_ONLY) {
+			count += bits.count_ones(covered)		
+		} else {
+			destination[0] = covered;
+		}
+
+		for index : int = 1; index < last; index+=1 {
+			current = current_row[index]
+			from_left = (current << expansion) | (current_row[index-1] >> (32 - expansion))
+			from_right = (current >> expansion) | (current_row[index+1] << (32 - expansion))
+			covered = from_left | from_right | above_row[index] | below_row[index]
+			if (FIRST_EXPANSION) {
+				covered |= current
+			}
+			if (COUNT_ONLY) {
+				count += bits.count_ones(covered)		
+			} else {
+				destination[index] = covered ;
+			}
+		}
+		current = current_row[last]
+		index := last
+
+		from_left = (current << expansion) | (current_row[index-1] >> (32 - expansion))
+		edge_fill := (current & last_bit) != 0 ? max(u32) : 0
+		tail_fill := edge_fill & ~last_word_mask
+		extended_current := current | tail_fill
+		from_right = (extended_current >> expansion) | (edge_fill << (32 - expansion))
+		covered = (current | from_left | from_right |
+				above_row[index] | below_row[index]) & last_word_mask
+		if (COUNT_ONLY) {
+			count += bits.count_ones(covered)		
+		} else {
+			destination[index] = covered ;
+		}
+	return count;
+}
 
 thread_expand_strip_log :: proc(
 	data_blue: []u32,
@@ -343,8 +469,60 @@ thread_expand_strip_log :: proc(
 		}
 		current, next = next, current
 		expanded += expansion
-		expansion = min(min(expanded, distance_threshold - expanded), 31)
+		expansion = next_expansion(expanded, distance_threshold)
 	}
+}
+
+build_ring_buffers :: proc(
+    distance_threshold: u32,
+    stride, workers: int,
+) -> []u32 {
+    if distance_threshold <= 1 {
+        return nil
+    }
+
+    buffer_rows := 0
+    expanded: u32 = 1
+
+    for expanded < distance_threshold {
+        expansion := next_expansion(expanded, distance_threshold)
+
+        buffer_rows += 2 * int(expansion) + 1
+        expanded += expansion
+    }
+
+    return make([]u32, buffer_rows * stride * workers)
+}
+
+// Consume one worker's buffers from data. The caller owns the returned
+// slice of descriptors. Each descriptor borrows the original backing storage.
+slice_ring_buffers :: proc(data: ^[]u32, distance_threshold: u32, stride: int) -> [][]u32 {
+	if distance_threshold <= 1 {
+		return nil
+	}
+
+	buffer_count := 0
+	for expanded: u32 = 1; expanded < distance_threshold; {
+		expanded += next_expansion(expanded, distance_threshold)
+		buffer_count += 1
+	}
+
+	buffers := make([][]u32, buffer_count)
+	expanded: u32 = 1
+	offset := 0
+	for &buffer in buffers {
+		expansion := next_expansion(expanded, distance_threshold)
+		end := offset + (2 * int(expansion) + 1) * stride
+		buffer = data^[offset:end]
+		offset = end
+		expanded += expansion
+	}
+	data^ = data^[offset:]
+	return buffers
+}
+
+next_expansion :: proc (expanded: u32, distance_threshold: u32) -> u32 {
+	return min(min(expanded, distance_threshold - expanded), 31)
 }
 
 thread_expand_log_ct_expansion :: proc(
